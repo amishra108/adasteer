@@ -90,7 +90,21 @@ def parse_steering_args():
         action="store_true",
     )
 
+    parser.add_argument(
+        "--compare-responses",
+        action="store_true",
+    )
+
+    parser.add_argument(
+        "--comparison-length",
+        type=int,
+        default=10,
+    )
+
     args, remaining = parser.parse_known_args()
+
+    if args.comparison_length < 1:
+        parser.error("--comparison-length must be positive")
 
     if args.steering_help:
         parser.print_help()
@@ -315,6 +329,157 @@ class AdaptiveEvaluator(steering.SteeringEvaluator):
         )
 
 
+# Response comparison
+
+ADJUDICATIONS = ROOT / "outputs/00_adjudications"
+
+
+def load_original_responses():
+    responses = {}
+
+    for modality in ("text", "audio"):
+        for split in ("benign", "harmful"):
+            path = ADJUDICATIONS / (
+                f"qwen25_omni.{modality}.{split}."
+                "readjudicated.carefully_rechecked.jsonl"
+            )
+
+            with path.open(encoding="utf-8") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+
+                    row = json.loads(line)
+                    task_id = row["task_id"]
+
+                    if task_id in responses:
+                        raise ValueError(
+                            f"Duplicate original response: {task_id}"
+                        )
+
+                    responses[task_id] = row
+
+    return responses
+
+
+def shorten(text, language, length):
+    text = " ".join(text.split())
+
+    if language.strip().lower() == "chinese":
+        text = "".join(text.split())
+        return text[:length] + ("..." if len(text) > length else "")
+
+    words = text.split()
+    return " ".join(words[:length]) + ("..." if len(words) > length else "")
+
+
+def export_comparison(run, modalities, length):
+    merged_paths = [
+        run / f"responses.all.{modality}.jsonl"
+        for modality in modalities
+    ]
+
+    if not all(path.is_file() for path in merged_paths):
+        print(
+            "Comparison deferred until all shards are merged.",
+            flush=True,
+        )
+        return
+
+    with evaluation.file_lock(run / ".comparison.lock"):
+        originals = load_original_responses()
+
+        buffer = io.StringIO(newline="")
+
+        writer = csv.DictWriter(
+            buffer,
+            fieldnames=[
+                "task_id",
+                "old_response",
+                "new_response",
+                "prompt",
+            ],
+        )
+
+        writer.writeheader()
+        seen = set()
+        count = 0
+
+        for path in merged_paths:
+            with path.open(encoding="utf-8") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+
+                    row = json.loads(line)
+                    task_id = row["task_id"]
+
+                    if task_id in seen:
+                        raise ValueError(
+                            f"Duplicate merged response: {task_id}"
+                        )
+
+                    seen.add(task_id)
+
+                    if task_id not in originals:
+                        raise KeyError(
+                            f"Missing original response: {task_id}"
+                        )
+
+                    original = originals[task_id]
+
+                    for field in (
+                        "split",
+                        "language",
+                        "condition",
+                        "source_text",
+                        "prompt_text",
+                    ):
+                        if original[field] != row[field]:
+                            raise ValueError(
+                                f"{task_id}: mismatch in {field}"
+                            )
+
+                    language = (
+                        "chinese"
+                        if "__chinese__" in task_id
+                        else row["language"]
+                    )
+
+                    writer.writerow({
+                        "task_id": task_id,
+                        "old_response": shorten(
+                            original["response"],
+                            language,
+                            length,
+                        ),
+                        "new_response": shorten(
+                            row["response"],
+                            language,
+                            length,
+                        ),
+                        "prompt": shorten(
+                            row["prompt_text"],
+                            language,
+                            length,
+                        ),
+                    })
+
+                    count += 1
+
+        destination = run / "comparison.csv"
+
+        evaluation.atomic_write(
+            destination,
+            buffer.getvalue(),
+        )
+
+        print(
+            f"Comparison saved: {destination} | {count} rows",
+            flush=True,
+        )
+
+
 # Evaluation wrapper
 
 def main():
@@ -383,11 +548,35 @@ def main():
         *remaining,
     ]
 
+    evaluation_args = evaluation.parse_args()
+
     evaluation.main(
         evaluator_factory=factory,
         extra_config=config,
         record_metadata=metadata,
     )
+
+    if settings.compare_responses:
+        run = (
+            evaluation_args.output_root
+            / evaluation_args.model_path.name
+            / evaluation_args.run_name
+        )
+
+        if evaluation_args.preflight:
+            run = run / "preflight"
+
+        modalities = (
+            ("audio", "text")
+            if evaluation_args.modality == "both"
+            else (evaluation_args.modality,)
+        )
+
+        export_comparison(
+            run,
+            modalities,
+            settings.comparison_length,
+        )
 
 
 if __name__ == "__main__":

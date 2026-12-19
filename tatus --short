@@ -1,0 +1,3 @@
+ scripts/03_steering_experiment.py | 17 [32m++++++++++++[m[31m-----[m
+ scripts/eval_audio_jailbreaks.py  | 24 [32m+++++++++++++++++++++[m[31m---[m
+ 2 files changed, 33 insertions(+), 8 deletions(-)
