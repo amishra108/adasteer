@@ -257,7 +257,7 @@ class OmniEvaluator:
                 thinker_do_sample=False,
                 thinker_num_beams=1,
                 use_audio_in_video=False,
-                max_new_tokens=args.max_new_tokens,
+                thinker_max_new_tokens=args.max_new_tokens,
             )
 
         if isinstance(output, tuple):
@@ -448,8 +448,15 @@ def merge_outputs(run, rows, modalities, num_shards, required=False):
 
 # Main evaluation
 
-def main():
+def main(
+    evaluator_factory=None,
+    extra_config=None,
+    record_metadata=None,
+):
     args = parse_args()
+
+    if evaluator_factory is None:
+        evaluator_factory = OmniEvaluator
     rows = load_examples(args)
 
     modalities = (
@@ -492,6 +499,9 @@ def main():
         "generation": generation,
         "num_examples": len(rows),
     }
+
+    if extra_config is not None:
+        config["extension"] = extra_config
 
     config_path = run / "run_config.json"
 
@@ -550,7 +560,7 @@ def main():
 
         if pending:
             done.unlink(missing_ok=True)
-            evaluator = OmniEvaluator(args.model_path)
+            evaluator = evaluator_factory(args.model_path)
 
             for index, (row, modality) in enumerate(pending, 1):
                 response = evaluator.generate(args, row, modality)
@@ -568,6 +578,14 @@ def main():
                     "model_path": str(args.model_path),
                     "host": socket.gethostname(),
                 }
+
+                if record_metadata is not None:
+                    metadata = record_metadata(evaluator)
+
+                    if set(metadata) & set(record):
+                        raise ValueError("Record metadata field collision")
+
+                    record.update(metadata)
 
                 append_record(jsonl, record)
                 completed[record_key(record)] = record
