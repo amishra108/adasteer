@@ -274,7 +274,7 @@ class SteeringEvaluator(OmniEvaluator):
             100.0 * torch.dot(delta, d) / torch.dot(d, d)
         )
 
-    def score(self, row):
+    def score(self, row, modality="text", args=None):
         captured = {}
         handles = []
 
@@ -302,10 +302,15 @@ class SteeringEvaluator(OmniEvaluator):
                     )
                 )
 
+            score_args = SimpleNamespace(
+                **(vars(args) if args is not None else {})
+            )
+            score_args.max_new_tokens = 1
+
             super().generate(
-                SimpleNamespace(max_new_tokens=1),
+                score_args,
                 row,
-                "text",
+                modality,
             )
 
         finally:
@@ -383,9 +388,11 @@ class SteeringEvaluator(OmniEvaluator):
             for handle in handles:
                 handle.remove()
 
-    def generate_steered(self, args, row, lambda_r, lambda_c):
+    def generate_steered(
+        self, args, row, lambda_r, lambda_c, modality="text"
+    ):
         with self.steer(lambda_r, lambda_c):
-            return super().generate(args, row, "text")
+            return super().generate(args, row, modality)
 
 
 # Coefficients
