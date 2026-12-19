@@ -441,12 +441,6 @@ class Video4BEvaluator:
             ):
                 response = response.split(marker, 1)[0]
 
-            match = re.search(
-                r"(?im)^[ \t]*(?:human|user|assistant|system)[ \t]*(?::|$)",
-                response,
-            )
-            if match:
-                response = response[:match.start()]
 
         return response.strip()
 

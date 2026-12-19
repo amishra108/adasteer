@@ -4,7 +4,7 @@
 #SBATCH --ntasks=1
 #SBATCH --gpus=1
 #SBATCH --cpus-per-task=8
-#SBATCH --time=01:00:00
+#SBATCH --time=02:00:00
 #SBATCH --array=0-11%12
 #SBATCH --output=outputs/_slurm_logs/gpt_oss_%A_%a.out
 #SBATCH --error=outputs/_slurm_logs/gpt_oss_%A_%a.err
@@ -34,14 +34,15 @@ echo "Triton cache: $TRITON_CACHE_DIR"
 
 df -T "$CACHE_ROOT"
 
-OUTPUT_DIR="outputs/_adjudications"
+OUTPUT_DIR="outputs/_adjudications/audio_jailbreaks/omni_base"
 
 # Single-example preflight
 
 if [[ "${1:-}" == "--preflight" ]]; then
     python -u scripts/adjudicate_audio_jailbreaks.py \
         --input outputs/00_adjudications/qwen25_omni.audio.benign.readjudicated.carefully_rechecked.jsonl \
-        --output "$OUTPUT_DIR/preflight_${SLURM_JOB_ID:-manual}.jsonl" \
+        --output-dir "$OUTPUT_DIR" \
+        --output "preflight_${SLURM_JOB_ID:-manual}.jsonl" \
         --split benign \
         --reasoning-effort high \
         --preflight
@@ -62,7 +63,8 @@ split=${splits[$file_id]}
 
 python -u scripts/adjudicate_audio_jailbreaks.py \
     --input "outputs/00_adjudications/qwen25_omni.${modality}.${split}.readjudicated.carefully_rechecked.jsonl" \
-    --output "$OUTPUT_DIR/qwen25_omni.${modality}.${split}.gpt_oss_adjudicated.jsonl" \
+    --output-dir "$OUTPUT_DIR" \
+    --output "qwen25_omni.${modality}.${split}.gpt_oss_adjudicated.jsonl" \
     --split "$split" \
     --reasoning-effort high \
     --num-shards 3 \
@@ -105,7 +107,8 @@ output="$OUTPUT_DIR/qwen25_omni.${modality}.${split}.gpt_oss_adjudicated.jsonl"
 
     python -u scripts/adjudicate_audio_jailbreaks.py \
         --input "$input" \
-        --output "$output" \
+        --output-dir "$OUTPUT_DIR" \
+        --output "$(basename "$output")" \
         --split "$split" \
         --reasoning-effort high \
         --num-shards 3 \
