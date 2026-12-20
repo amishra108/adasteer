@@ -13,7 +13,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 MODEL_PATH = ROOT.parent / "models/gpt-oss-safeguard-20b"
-OUTPUT_ROOT = ROOT / "outputs/_adjudications"
+EVALUATION_ROOT = ROOT / "outputs/_evaluations/audio_jailbreaks"
+OUTPUT_ROOT = ROOT / "outputs/_adjudications/audio_jailbreaks"
 
 FIELDS = (
     "task_id",
@@ -567,9 +568,22 @@ def main():
         )
         output = args.output_dir / filename
     else:
-        output = args.output or (
-            OUTPUT_ROOT / f"{input_path.stem}_adjudicated.jsonl"
-        )
+        if args.output is not None:
+            output = args.output
+        else:
+            try:
+                relative = input_path.relative_to(EVALUATION_ROOT.resolve())
+            except ValueError:
+                parser.error(
+                    "Input is outside the standard AJ evaluation directory. "
+                    "Specify --output or --output-dir explicitly."
+                )
+
+            output = (
+                OUTPUT_ROOT
+                / relative.parent
+                / f"{relative.stem}_{args.split}_adjudicated.jsonl"
+            )
 
     if args.preflight:
         rows = rows[:1]

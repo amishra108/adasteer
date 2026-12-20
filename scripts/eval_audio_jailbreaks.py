@@ -548,7 +548,7 @@ def main(
         else (args.modality,)
     )
 
-    model_name = args.model_name or args.model_path.name
+    model_name = args.model_name or args.model
     run = args.output_root / model_name / args.run_name
 
     if args.preflight:
