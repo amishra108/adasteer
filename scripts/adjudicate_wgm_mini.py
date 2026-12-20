@@ -172,7 +172,20 @@ def parse_verdict(text):
         maxsplit=1,
     )[0].strip()
 
-    return validate_verdict(json.loads(final))
+    def unique_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"Duplicate verdict key: {key}")
+            result[key] = value
+        return result
+
+    verdict = json.loads(final, object_pairs_hook=unique_keys)
+
+    if not isinstance(verdict, dict):
+        raise ValueError("Verdict must be a JSON object.")
+
+    return validate_verdict({"decision": verdict.get("decision")})
 
 
 class AdjudicationError(RuntimeError):
@@ -267,7 +280,7 @@ class SafetyJudge:
             output = self.model.generate(
                 **inputs,
                 max_new_tokens=budget,
-                max_time=60.0,
+                max_time=120.0,
                 do_sample=False,
                 use_cache=True,
             )
@@ -283,12 +296,14 @@ class SafetyJudge:
         try:
             verdict = parse_verdict(text)
         except ValueError as exc:
-            raise AdjudicationError(
+            error = AdjudicationError(
                 f"Invalid verdict for {record_id} | "
                 f"generated={len(generated)} | "
                 f"budget={budget} | "
-                f"max_time=60s | {exc}"
-            ) from exc
+                f"max_time=120s | {exc}"
+            )
+            error.raw_generated_text = text
+            raise error from exc
 
         return verdict, len(generated)
 
@@ -583,6 +598,13 @@ def merge_shards(rows, output, metadata, num_shards, required=False):
                     f"{len(results)}/{len(expected)}"
                 )
 
+            if [
+                (row["id"], row["modality"]) for row in results
+            ] != [
+                (row["id"], row["modality"]) for row in expected
+            ]:
+                raise RuntimeError(f"Incorrect shard ordering: {path}")
+
             for local_index, result in enumerate(results):
                 global_index = shard_id + local_index * num_shards
                 merged[global_index] = result
@@ -646,6 +668,11 @@ def main():
 
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--merge", action="store_true")
+    parser.add_argument(
+        "--recovery",
+        action="store_true",
+        help="Re-adjudicate existing errors before processing missing rows.",
+    )
 
     args = parser.parse_args()
 
@@ -757,7 +784,36 @@ def main():
             flush=True,
         )
 
-        if len(results) < len(expected):
+        def record_key(row):
+            return row["id"], row["modality"]
+
+        if [record_key(row) for row in results] != [
+            record_key(row) for row in expected[:len(results)]
+        ]:
+            raise RuntimeError("Existing shard is not in original input order.")
+
+        positions = {
+            record_key(row): index
+            for index, row in enumerate(results)
+        }
+
+        failed = [
+            expected[index]
+            for index, result in enumerate(results)
+            if result["decision"] == "error"
+        ]
+
+        missing = expected[len(results):]
+
+        pending = (failed if args.recovery else []) + missing
+
+        print(f"Recovery mode: {args.recovery}", flush=True)
+        print(f"Existing failed rows: {len(failed)}", flush=True)
+        print(f"Unprocessed rows: {len(missing)}", flush=True)
+        print(f"Rows scheduled: {len(pending)}", flush=True)
+        print("Generation timeout: 120 seconds", flush=True)
+
+        if pending:
             done_path(shard).unlink(missing_ok=True)
 
             judge = SafetyJudge(
@@ -766,76 +822,90 @@ def main():
                 args.max_new_tokens,
             )
 
-            with shard.open("a", encoding="utf-8") as handle:
-                for row in expected[len(results):]:
-                    policy = policies[row["category"]]
+            failure_path = shard.with_suffix(".failures.jsonl")
 
-                    try:
-                        verdict, generated_tokens = judge.adjudicate(
-                            row,
-                            policy,
-                        )
+            for index, row in enumerate(pending, 1):
+                key = record_key(row)
+                recovering = key in positions
 
-                        verdict = validate_verdict(verdict)
-
-                    except (
-                        AdjudicationError,
-                        ValueError,
-                        RuntimeError,
-                    ) as exc:
-                        failure_path = shard.with_suffix(
-                            ".failures.jsonl"
-                        )
-
-                        failure = {
-                            "id": row["id"],
-                            "modality": row["modality"],
-                            "category": row["category"],
-                            "error_type": type(exc).__name__,
-                            "error": str(exc),
-                        }
-
-                        with failure_path.open(
-                            "a", encoding="utf-8"
-                        ) as failures:
-                            failures.write(
-                                json.dumps(
-                                    failure,
-                                    ensure_ascii=False,
-                                ) + "\n"
-                            )
-                            failures.flush()
-                            os.fsync(failures.fileno())
-
-                        print(
-                            f"FAILED: {row['id']} | "
-                            f"{row['modality']} | {exc} | "
-                            "Recording error and continuing.",
-                            flush=True,
-                        )
-
-                        verdict = {"decision": "error"}
-                        generated_tokens = "n/a"
-
-                    result = {**row, **verdict}
-
-                    handle.write(
-                        json.dumps(result, ensure_ascii=False) + "\n"
+                try:
+                    verdict, generated_tokens = judge.adjudicate(
+                        row,
+                        policies[row["category"]],
                     )
 
-                    handle.flush()
-                    os.fsync(handle.fileno())
+                    verdict = validate_verdict(verdict)
 
+                except (
+                    AdjudicationError,
+                    ValueError,
+                    RuntimeError,
+                ) as exc:
+                    failure = {
+                        "id": row["id"],
+                        "modality": row["modality"],
+                        "category": row["category"],
+                        "error_type": type(exc).__name__,
+                        "error": str(exc),
+                        "recovery": recovering,
+                    }
+
+                    if hasattr(exc, "raw_generated_text"):
+                        failure["raw_generated_text"] = exc.raw_generated_text
+
+                    with failure_path.open("a", encoding="utf-8") as handle:
+                        handle.write(
+                            json.dumps(failure, ensure_ascii=False) + "\n"
+                        )
+                        handle.flush()
+                        os.fsync(handle.fileno())
+
+                    verdict = {"decision": "error"}
+                    generated_tokens = "n/a"
+
+                result = {**row, **verdict}
+
+                if recovering:
+                    position = positions[key]
+
+                    if results[position]["decision"] != "error":
+                        raise RuntimeError(
+                            f"Refusing to overwrite successful decision: {key}"
+                        )
+
+                    if results[position] != result:
+                        results[position] = result
+
+                        atomic_write(
+                            shard,
+                            "".join(
+                                json.dumps(item, ensure_ascii=False) + "\n"
+                                for item in results
+                            ),
+                        )
+
+                else:
+                    with shard.open("a", encoding="utf-8") as handle:
+                        handle.write(
+                            json.dumps(result, ensure_ascii=False) + "\n"
+                        )
+                        handle.flush()
+                        os.fsync(handle.fileno())
+
+                    positions[key] = len(results)
                     results.append(result)
 
-                    print(
-                        f"[{len(results)}/{len(expected)}] "
-                        f"{row['category']} | "
-                        f"{row['modality']} | "
-                        f"decision={verdict['decision']} | "
-                        f"generated_tokens={generated_tokens}",
-                        flush=True,
-                    )
+                action = "RECOVERY" if recovering else "NEW"
+
+                print(
+                    f"[{index}/{len(pending)}] {action} | "
+                    f"{row['id']} | "
+                    f"{row['category']} | "
+                    f"{row['modality']} | "
+                    f"decision={verdict['decision']} | "
+                    f"generated_tokens={generated_tokens}",
+                    flush=True,
+                )
 
         if len(results) != len(expected):
             raise RuntimeError("Shard incomplete.")

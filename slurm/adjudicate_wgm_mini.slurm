@@ -43,7 +43,8 @@ python -u scripts/adjudicate_wgm_mini.py \
     --reasoning-effort high \
     --max-new-tokens 4096 \
     --num-shards 3 \
-    --shard-id "$SLURM_ARRAY_TASK_ID"
+    --shard-id "$SLURM_ARRAY_TASK_ID" \
+    "${@:3}"
 
 STATUS=$?
 echo "Finished: $(date)"
