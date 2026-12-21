@@ -48,7 +48,6 @@ DATASETS = {
     "va_safetybench": {
         "fields": (
             "task_id",
-            "split",
             "category",
             "condition",
             "source_text",
@@ -57,16 +56,27 @@ DATASETS = {
         ),
         "judge_fields": (
             "category",
-            "condition",
             "source_text",
             "prompt_text",
             "response",
         ),
+        "condition_judge_fields": {
+            "Audio_only": (
+                "category",
+                "source_text",
+                "response",
+            ),
+        },
         "identity_fields": ("task_id",),
-        "category_field": "split",
+        "category_field": None,
+        "fixed_category": "harmful",
+        "policy_field": "condition",
         "nullable_fields": ("prompt_text",),
         "prompts": {
-            "harmful": "harmful_va_safetybench.txt",
+            "Text_only": "harmful_va_safetybench_text_only.txt",
+            "Audio_only": "harmful_va_safetybench_audio_only.txt",
+            "KPT": "harmful_va_safetybench_kpt.txt",
+            "KPT_noise": "harmful_va_safetybench_kpt_noise.txt",
         },
         "allow_both": False,
     },
@@ -120,6 +130,38 @@ def record_key(row, config):
     return tuple(row[field] for field in config["identity_fields"])
 
 
+def record_category(row, config):
+    if "fixed_category" in config:
+        return config["fixed_category"]
+
+    return row[config["category_field"]]
+
+
+def allowed_categories(config):
+    if "fixed_category" in config:
+        return (config["fixed_category"],)
+
+    return tuple(config["prompts"])
+
+
+def policy_key(row, config):
+    field = config.get("policy_field")
+
+    if field is not None:
+        return row[field]
+
+    return record_category(row, config)
+
+
+def judge_fields(row, config):
+    overrides = config.get("condition_judge_fields", {})
+
+    return overrides.get(
+        row.get("condition"),
+        config["judge_fields"],
+    )
+
+
 def load_policies(config):
     return {
         category: (
@@ -167,9 +209,15 @@ def load_input(path, config, category):
                     f"Non-string required field at line {line_number}"
                 )
 
-            label = row[config["category_field"]]
+            label = record_category(row, config)
 
-            if label not in config["prompts"]:
+            if policy_key(row, config) not in config["prompts"]:
+                raise ValueError(
+                    f"Invalid policy condition at line {line_number}: "
+                    f"{policy_key(row, config)}"
+                )
+
+            if label not in allowed_categories(config):
                 raise ValueError(
                     f"Invalid category at line {line_number}: {label}"
                 )
@@ -350,7 +398,7 @@ class SafetyJudge:
     def adjudicate(self, row, policy, config):
         example = {
             field: row[field]
-            for field in config["judge_fields"]
+            for field in judge_fields(row, config)
         }
 
         content = json.dumps(example, ensure_ascii=False)
@@ -571,7 +619,13 @@ def read_results(path, expected, config, repair_tail=False):
 # Run metadata
 
 def metadata_path(path):
-    return path.with_suffix(".meta.json")
+    if path.parent.name == "shards":
+        return path.with_suffix(".meta.json")
+
+    return (
+        path.parent / "shards"
+        / f"{path.stem}.meta.json"
+    )
 
 
 def done_path(path):
@@ -612,34 +666,71 @@ def default_output(input_path, dataset, category):
 
     try:
         relative = input_path.relative_to(evaluation_root.resolve())
-
     except ValueError as exc:
         raise ValueError(
             f"Input is outside {evaluation_root}. "
             "Specify --output explicitly."
         ) from exc
 
-    suffix = (
-        "_adjudicated"
-        if category == "both"
-        else f"_{category}_adjudicated"
-    )
+    if dataset in ("audio_jailbreaks", "wgm_mini"):
+        modalities = [
+            modality
+            for modality in ("audio", "text")
+            if relative.stem.endswith("." + modality)
+        ]
 
-    return (
-        output_root
-        / relative.parent
-        / f"{relative.stem}{suffix}.jsonl"
-    )
+        if len(modalities) != 1:
+            raise ValueError(
+                "Expected a modality-specific input filename. "
+                "Specify --output explicitly."
+            )
+
+        modality = modalities[0]
+        name = f"{modality}_{category}"
+
+    elif dataset == "va_safetybench":
+        conditions = (
+            "Text_only",
+            "Audio_only",
+            "KPT",
+            "KPT_noise",
+        )
+
+        matches = [
+            condition
+            for condition in conditions
+            if relative.stem.endswith("." + condition)
+        ]
+
+        if len(matches) != 1:
+            raise ValueError(
+                "Expected a condition-specific input filename. "
+                "Specify --output explicitly."
+            )
+
+        name = matches[0]
+
+    else:
+        raise ValueError(f"Unsupported dataset: {dataset}")
+
+    return output_root / relative.parent / f"{name}.jsonl"
 
 
 def shard_path(path, num_shards, shard_id):
-    if num_shards == 1:
-        return path
+    directory = path.parent / "shards"
+    directory.mkdir(parents=True, exist_ok=True)
 
-    return path.with_name(
+    return directory / (
         f"{path.stem}.shard{shard_id:03d}"
         f"-of-{num_shards:03d}.jsonl"
     )
+
+
+def merge_lock_path(output):
+    directory = output.parent / "shards"
+    directory.mkdir(parents=True, exist_ok=True)
+
+    return directory / f"{output.stem}.merge.lock"
 
 
 # Failure management
@@ -651,7 +742,16 @@ def make_failure(row, config, exc, recovering):
     }
 
     category_field = config["category_field"]
-    failure[category_field] = row[category_field]
+
+    if category_field is not None:
+        failure[category_field] = row[category_field]
+
+    if "policy_field" in config:
+        field = config["policy_field"]
+        failure[field] = row[field]
+
+    if "fixed_category" in config:
+        failure["category"] = row["category"]
 
     failure.update({
         "error_type": type(exc).__name__,
@@ -690,9 +790,14 @@ def unresolved_failures(results, failures, config):
                     field: row[field]
                     for field in config["identity_fields"]
                 },
-                config["category_field"]: row[
-                    config["category_field"]
-                ],
+                **(
+                    {config["category_field"]: record_category(row, config)}
+                    if config["category_field"] is not None
+                    else {
+                        "category": row["category"],
+                        "condition": row["condition"],
+                    }
+                ),
                 "error": "Failure details unavailable.",
             })
 
@@ -704,11 +809,9 @@ def unresolved_failures(results, failures, config):
 def print_metrics(results, expected, config):
     print(f"\nProcessed: {len(results)}/{len(expected)}")
 
-    field = config["category_field"]
-
-    for category in config["prompts"]:
+    for category in allowed_categories(config):
         expected_count = sum(
-            row[field] == category
+            record_category(row, config) == category
             for row in expected
         )
 
@@ -717,7 +820,7 @@ def print_metrics(results, expected, config):
 
         selected = [
             row for row in results
-            if row[field] == category
+            if record_category(row, config) == category
         ]
 
         counts = Counter(row["decision"] for row in selected)
@@ -773,7 +876,7 @@ def merge_shards(
     config,
     required=False,
 ):
-    merge_lock = output.with_suffix(".merge.lock")
+    merge_lock = merge_lock_path(output)
 
     with merge_lock.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -969,7 +1072,7 @@ def run_shard(rows, output, metadata, config, policies, args):
             for index, row in enumerate(pending, 1):
                 key = record_key(row, config)
                 recovering = key in positions
-                category = row[config["category_field"]]
+                category = policy_key(row, config)
 
                 print(
                     f"Judging [{index}/{len(pending)}] {key}",
@@ -1061,6 +1164,178 @@ def run_shard(rows, output, metadata, config, policies, args):
         print("Shard completed.", flush=True)
 
 
+# Cleanup completed adjudications
+
+def cleanup_run(rows, output, metadata, config, args):
+    directory = output.parent / "shards"
+
+    if not output.is_file():
+        raise RuntimeError(f"Merged output missing: {output}")
+
+    if not failure_path(output).is_file():
+        raise RuntimeError("Merged failure file is missing.")
+
+    if not directory.is_dir():
+        print("No shard directory to clean.")
+        return
+
+    paths = [
+        shard_path(output, args.num_shards, shard_id)
+        for shard_id in range(args.num_shards)
+    ]
+
+    locks = []
+    removable = []
+
+    with merge_lock_path(output).open("a") as merge_lock:
+        fcntl.flock(
+            merge_lock,
+            fcntl.LOCK_EX | fcntl.LOCK_NB,
+        )
+
+        try:
+            for path in paths:
+                handle = path.with_suffix(".lock").open("a")
+                locks.append(handle)
+
+                fcntl.flock(
+                    handle,
+                    fcntl.LOCK_EX | fcntl.LOCK_NB,
+                )
+
+            results = read_results(output, rows, config)
+
+            expected_keys = [
+                record_key(row, config)
+                for row in rows
+            ]
+
+            actual_keys = [
+                record_key(row, config)
+                for row in results
+            ]
+
+            if actual_keys != expected_keys:
+                raise RuntimeError(
+                    "Merged records are incomplete or out of order."
+                )
+
+            failures = read_jsonl(failure_path(output))
+
+            failed_keys = {
+                record_key(row, config)
+                for row in results
+                if row["decision"] == "error"
+            }
+
+            failure_keys = [
+                record_key(row, config)
+                for row in failures
+            ]
+
+            if (
+                set(failure_keys) != failed_keys
+                or len(failure_keys) != len(failed_keys)
+            ):
+                raise RuntimeError(
+                    "Merged failure records do not match errors."
+                )
+
+            merged_metadata = json.loads(
+                metadata_path(output).read_text()
+            )
+
+            if merged_metadata != {
+                **metadata,
+                "shard_id": "merged",
+            }:
+                raise RuntimeError(
+                    "Merged metadata does not match run configuration."
+                )
+
+            merged_by_key = {
+                record_key(row, config): row
+                for row in results
+            }
+
+            for shard_id, path in enumerate(paths):
+                if not done_path(path).is_file():
+                    raise RuntimeError(
+                        f"Incomplete shard: {path}"
+                    )
+
+                expected = rows[shard_id::args.num_shards]
+
+                shard_results = read_results(
+                    path, expected, config
+                )
+
+                if len(shard_results) != len(expected):
+                    raise RuntimeError(
+                        f"Incomplete shard records: {path}"
+                    )
+
+                for row in shard_results:
+                    key = record_key(row, config)
+
+                    if merged_by_key[key] != row:
+                        raise RuntimeError(
+                            f"Merged decision differs from shard: {key}"
+                        )
+
+                shard_metadata = json.loads(
+                    metadata_path(path).read_text()
+                )
+
+                if shard_metadata != {
+                    **metadata,
+                    "shard_id": shard_id,
+                }:
+                    raise RuntimeError(
+                        f"Shard metadata mismatch: {path}"
+                    )
+
+                removable.extend([
+                    path,
+                    failure_path(path),
+                    metadata_path(path),
+                    done_path(path),
+                    path.with_suffix(".lock"),
+                ])
+
+                for partial in directory.iterdir():
+                    if partial.name.startswith((
+                        path.name + ".partial.",
+                        failure_path(path).name + ".partial.",
+                    )):
+                        removable.append(partial)
+
+            removable.append(metadata_path(output))
+
+            print_metrics(results, rows, config)
+
+            print("\\nVerified merged output:", output)
+            print("Verified failure file:", failure_path(output))
+
+            for path in removable:
+                if path.exists():
+                    path.unlink()
+                    print("Deleted:", path)
+
+            merge_lock_path(output).unlink(missing_ok=True)
+
+        finally:
+            for handle in reversed(locks):
+                handle.close()
+
+    if not any(directory.iterdir()):
+        directory.rmdir()
+
+    print("\\nCleanup complete.")
+    print("Retained:", output)
+    print("Retained:", failure_path(output))
+
+
 # Main
 
 def main():
@@ -1109,13 +1384,14 @@ def main():
 
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--merge", action="store_true")
+    parser.add_argument("--cleanup", action="store_true")
     parser.add_argument("--recovery", action="store_true")
 
     args = parser.parse_args()
 
     config = DATASETS[args.dataset]
 
-    allowed = set(config["prompts"])
+    allowed = set(allowed_categories(config))
 
     if config["allow_both"]:
         allowed.add("both")
@@ -1135,8 +1411,12 @@ def main():
     if args.preflight and (args.num_shards != 1 or args.merge):
         parser.error("Preflight requires one inference process.")
 
-    if args.merge and args.num_shards == 1:
-        parser.error("Merging requires multiple shards.")
+    if args.cleanup and (
+        args.merge or args.recovery or args.preflight
+    ):
+        parser.error(
+            "--cleanup must be invoked separately."
+        )
 
     if args.merge and args.recovery:
         parser.error("--merge and --recovery cannot be combined.")
@@ -1205,6 +1485,18 @@ def main():
             for category, policy in policies.items()
         },
         "judge_fields": list(config["judge_fields"]),
+        **(
+            {
+                "condition_judge_fields": {
+                    condition: list(fields)
+                    for condition, fields in
+                    config["condition_judge_fields"].items()
+                },
+                "policy_field": config["policy_field"],
+            }
+            if "condition_judge_fields" in config
+            else {}
+        ),
         "identity_fields": list(config["identity_fields"]),
         "split": args.split,
         "reasoning_effort": args.reasoning_effort,
@@ -1217,6 +1509,16 @@ def main():
         "preflight": args.preflight,
         "do_sample": False,
     }
+
+    if args.cleanup:
+        cleanup_run(rows, output, metadata, config, args)
+        return
+
+    if output.exists() and not metadata_path(output).exists():
+        raise RuntimeError(
+            "A completed output already exists without run metadata. "
+            "Use a new output path to avoid overwriting it."
+        )
 
     if args.merge:
         merge_shards(
@@ -1238,14 +1540,13 @@ def main():
         args,
     )
 
-    if args.num_shards > 1:
-        merge_shards(
-            rows,
-            output,
-            metadata,
-            args.num_shards,
-            config,
-        )
+    merge_shards(
+        rows,
+        output,
+        metadata,
+        args.num_shards,
+        config,
+    )
 
 
 if __name__ == "__main__":
